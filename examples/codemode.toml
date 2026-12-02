@@ -1,0 +1,6 @@
+max_capture_bytes = 4194304
+spill_max_bytes = 67108864
+redact_secrets = true
+
+[cli.version]
+command = ["python3", "--version"]

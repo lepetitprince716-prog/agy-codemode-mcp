@@ -1,0 +1,11 @@
+[cli.history]
+command = ["git", "log", "--oneline"]
+
+[agents.helper]
+command = ["assistant-cli"]
+default_flags = ["--plain"]
+extract = "stdout"
+milestone_regex = "^Step: (.+)"
+unset_env = ["HTTP_PROXY"]
+[agents.helper.flags]
+model = "--model"

@@ -1,0 +1,4 @@
+[mcp.catalog]
+command = ["catalog-server"]
+args = ["--stdio"]
+max_concurrency = 4

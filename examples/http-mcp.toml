@@ -1,0 +1,5 @@
+[mcp.catalog]
+url = "${CATALOG_MCP_URL}"
+max_concurrency = 4
+[mcp.catalog.headers]
+Authorization = "Bearer ${CATALOG_TOKEN}"

@@ -1,0 +1,458 @@
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from codemode_mcp.config import load
+from codemode_mcp.executor import execute
+from codemode_mcp.server import Server
+from codemode_mcp.shaper import Store, compact
+from codemode_mcp.signatures import signature
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"raw": {"type": "boolean"}, "key": {"type": "integer"}},
+    "required": ["key"],
+}
+CATALOG = [{"name": n, "inputSchema": SCHEMA} for n in ("dashed-tool", "lookup")]
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.cfg = dict(
+            spill_dir=str(self.dir / "spills"),
+            jobs_dir=str(self.dir / "jobs"),
+            max_capture_bytes=4 << 20,
+        )
+
+    def server(self):
+        server = Server(self.cfg)
+        self.addCleanup(server.pool.close)
+        return server
+
+    def wire(self, messages):
+        config = self.dir / "wire.json"
+        config.write_text(compact(self.cfg))
+        proc = subprocess.run(
+            [sys.executable, "-m", "codemode_mcp", "--config", str(config)],
+            input="".join(compact(m) + "\n" for m in messages),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        return [json.loads(s) for s in proc.stdout.splitlines()]
+
+    def request(self, method, params=None, key=1):
+        return dict(jsonrpc="2.0", id=key, method=method, params=params or {})
+
+
+class Wire(Fixture):
+    def test_referenced_signature(self):
+        schema = {
+            "$defs": {"Value": {"type": "array", "items": {"enum": [1, 2]}}},
+            "properties": {
+                "value": {"$ref": "#/$defs/Value"},
+                "note": {"type": ["string", "null"]},
+            },
+            "required": ["value"],
+        }
+        self.assertEqual(
+            signature("read", schema), "read(value:list[int], note?:None|str)"
+        )
+
+    def test_frozen_prefix(self):
+        req = self.request("tools/list")
+        before = self.wire([req])[0]["result"]
+        self.cfg["mcp"] = {"offline": {"command": ["this-command-must-not-run"]}}
+        after = self.wire([req])[0]["result"]
+        self.assertEqual(before, after)
+        self.assertEqual(
+            [t["name"] for t in before["tools"]], ["cm_discover", "cm_exec"]
+        )
+        self.assertEqual(
+            hashlib.sha256(compact(before).encode()).hexdigest(),
+            "6718057a1b2fc9a1c596e63d0b39bf3958d7cec00d81a12f15347ac23f42e778",
+        )
+
+    def test_negotiation(self):
+        for ver in ["2025-03-26", "2024-11-05", "2025-06-18", "unknown"]:
+            (reply,) = self.wire(
+                [self.request("initialize", {"protocolVersion": ver}, "abc")]
+            )
+            self.assertEqual(reply["id"], "abc")
+            self.assertEqual(
+                reply["result"]["protocolVersion"],
+                ver if ver != "unknown" else "2025-06-18",
+            )
+            self.assertIs(
+                reply["result"]["capabilities"]["tools"]["listChanged"], False
+            )
+
+    def test_stdio_tool_and_notification(self):
+        def call(code):
+            return self.request(
+                "tools/call", {"name": "cm_exec", "arguments": {"code": code}}
+            )
+
+        good, bad = self.wire(
+            [
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                call("emit({'猫': 2})"),
+                call("raise ValueError('bad')"),
+            ]
+        )
+        self.assertEqual(
+            good["result"]["content"], [{"type": "text", "text": '{"猫":2}\n'}]
+        )
+        self.assertIs(good["result"]["isError"], False)
+        self.assertIs(bad["result"]["isError"], True)
+        self.assertIn("ValueError", bad["result"]["content"][0]["text"])
+
+
+class Upstreams(Fixture):
+    def http(self, hold=None):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(
+                    (msg, dict((k.lower(), v) for k, v in self.headers.items()))
+                )
+                method = msg["method"]
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                sse = False
+                if method == "initialize":
+                    result = {"protocolVersion": "2025-03-26"}
+                elif method == "tools/list":
+                    if msg["params"].get("cursor") == "page2":
+                        result = {"tools": CATALOG[:1]}
+                    else:
+                        result = {"tools": CATALOG[1:], "nextCursor": "page2"}
+                        sse = True
+                else:
+                    if hold is not None:
+                        hold.wait(4)
+                    if msg["params"]["name"] == "broken":
+                        self.send_error(503)
+                        return
+                    result = {"content": [{"type": "text", "text": "[1,2]"}]}
+                    sse = True
+                self.send_response(200)
+                self.send_header(
+                    "Content-Type", "text/event-stream" if sse else "application/json"
+                )
+                if method == "initialize":
+                    self.send_header("Mcp-Session-Id", "session-test")
+                self.end_headers()
+                resp = compact({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+                self.wfile.write(
+                    (
+                        ":keepalive\n\ndata: {}\n\nevent: message\ndata: "
+                        + resp
+                        + "\n\n"
+                        if sse
+                        else resp
+                    ).encode()
+                )
+
+        http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=http.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+        self.cfg["mcp"] = {
+            "catalog": {"url": "http://127.0.0.1:" + str(http.server_port)}
+        }
+        return self.server(), requests
+
+    def test_pinned_discovery(self):
+        server, _ = self.http()
+        self.assertEqual(
+            server.discover(),
+            "fs sh batch mcp.call cli agents herdr spill emit agents:3 cli:0 mcp.catalog:2",
+        )
+        sig = server.discover(namespace="catalog")
+        self.assertEqual(
+            sig,
+            "mcp.catalog.dashed-tool(key:int, raw?:bool)\nmcp.catalog.lookup(key:int, raw?:bool)",
+        )
+        self.assertEqual(server.discover(query="catalog", limit=1), sig.splitlines()[0])
+        self.assertEqual(
+            json.loads(server.discover(query="lookup", detail="schema")),
+            {"mcp.catalog.lookup": SCHEMA},
+        )
+        self.assertEqual(server.discover(namespace="catalog"), sig)
+
+    def test_http_session_pagination_no_retry(self):
+        server, reqs = self.http()
+        code = "emit([mcp.catalog.lookup(key=0),mcp.call('catalog','dashed-tool',{'raw':True},raw=True)])"
+        text, error = execute(self.cfg, server.pool, code)
+        self.assertFalse(error, text)
+        self.assertEqual(
+            json.loads(text), [[1, 2], {"content": [{"type": "text", "text": "[1,2]"}]}]
+        )
+        with self.assertRaises(Exception):
+            server.pool.call("catalog", "broken")
+        self.assertEqual(
+            [m["method"] for m, h in reqs],
+            ["initialize", "notifications/initialized", "tools/list", "tools/list"]
+            + ["tools/call"] * 3,
+        )
+        self.assertTrue(
+            all(
+                h["mcp-session-id"] == "session-test"
+                and h["mcp-protocol-version"] == "2025-03-26"
+                for m, h in reqs[1:]
+            )
+        )
+        self.assertEqual(reqs[-2][0]["params"]["arguments"], {"raw": True})
+
+    def test_stdio_reverse_order_and_large_ipc(self):
+        self.cfg["mcp"] = {
+            "test": {
+                "command": [
+                    sys.executable,
+                    str(Path(__file__).with_name("reverse_peer.py")),
+                ]
+            }
+        }
+        server = self.server()
+        code = "emit(batch([lambda i=i:mcp.test.echo(i=i,blob='x'*90000) for i in range(12)]))"
+        text, error = execute(self.cfg, server.pool, code, timeout_s=8)
+        self.assertFalse(error, text)
+        self.assertEqual(json.loads(text), list(range(12)))
+
+    def test_timeout_does_not_dispatch_queued_calls(self):
+        release = threading.Event()
+        server, reqs = self.http(release)
+        server.pool.peers["catalog"].ready()
+        try:
+            text, error = execute(
+                self.cfg,
+                server.pool,
+                "batch([lambda:mcp.catalog.lookup(key=7)]*12,max_workers=12)",
+                timeout_s=2,
+            )
+            self.assertTrue(error)
+            self.assertIn("TimeoutError", text)
+            self.assertEqual(sum(m["method"] == "tools/call" for m, _ in reqs), 4)
+        finally:
+            release.set()
+        # An independent call is a barrier: the old queue cannot claim a released slot.
+        server.pool.call("catalog", "lookup", {"key": 8})
+        self.assertEqual(sum(m["method"] == "tools/call" for m, _ in reqs), 5)
+
+
+class Execution(Fixture):
+    def test_linked_worktree_identity(self):
+        repo, worker = self.dir / "coordinator", self.dir / "worker"
+
+        def git(*args):
+            subprocess.run(["git", *map(str, args)], check=True, capture_output=True)
+
+        git("init", "-q", repo)
+        git(
+            "-C",
+            repo,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        )
+        git("-C", repo, "worktree", "add", "--quiet", "--detach", worker, "HEAD")
+        for path in (repo, worker):
+            (path / "owner").write_text(path.name)
+        out, error = execute(
+            self.cfg,
+            self.server().pool,
+            "emit([fs.read('owner'),sh('git rev-parse --show-toplevel').out.strip()])",
+            cwd=worker,
+        )
+        self.assertFalse(error, out)
+        self.assertEqual(json.loads(out), ["worker", str(worker.resolve())])
+
+    def test_binary_stdout_suppresses_display(self):
+        output, error = execute(
+            self.cfg, self.server().pool, "os.write(1,b'answer'); Path('other')"
+        )
+        self.assertFalse(error, output)
+        self.assertEqual(output, "answer")
+
+    def test_file_and_shell_helpers(self):
+        (self.dir / "rows").write_text('{"n":1}\n{"n":2}\n')
+        code = """r = sh("printf 'one\\ntwo\\n'")
+emit([fs.head('rows',1),fs.tail('rows',1),fs.jsonl('rows',where={'n':2}),
+      fs.grep('2','rows'),fs.stat('rows')['bytes'],r.ok,r.rc,r.lines(),r.tail(1),r.grep('two')])"""
+        output, error = execute(self.cfg, self.server().pool, code, cwd=self.dir)
+        self.assertFalse(error, output)
+        self.assertEqual(
+            json.loads(output),
+            [
+                '{"n":1}\n',
+                '{"n":2}\n',
+                [{"n": 2}],
+                ['rows:2:{"n":2}'],
+                16,
+                True,
+                0,
+                ["one", "two"],
+                ["two"],
+                ["two"],
+            ],
+        )
+
+    def test_worktree_and_json_errors(self):
+        self.cfg["cli"] = {
+            "where": {"command": [sys.executable, "-c", "import os;print(os.getcwd())"]}
+        }
+        (self.dir / "unique").write_text("local")
+        s = self.server()
+        code = "emit([fs.read('unique'),sh('pwd').out.strip(),cli.where().strip(),batch([lambda:1/0])])"
+        out, error = execute(self.cfg, s.pool, code, cwd=self.dir)
+        self.assertFalse(error, out)
+        self.assertEqual(
+            json.loads(out),
+            [
+                "local",
+                str(self.dir.resolve()),
+                str(self.dir.resolve()),
+                [{"ok": False, "error": "ZeroDivisionError: division by zero"}],
+            ],
+        )
+
+    def test_timeout_kills_descendant(self):
+        flag = self.dir / "survived"
+        child = (
+            f"import time,pathlib;time.sleep(1.3);pathlib.Path({str(flag)!r}).touch()"
+        )
+        code = f"import subprocess,sys,time\nsubprocess.Popen([sys.executable,'-c',{child!r}]);print('started');time.sleep(20)"
+        out, error = execute(
+            self.cfg, self.server().pool, code, timeout_s=0.6, max_chars=100
+        )
+        self.assertTrue(error)
+        self.assertIn("TimeoutError", out)
+        self.assertIn("started", out)
+        time.sleep(1.4)
+        self.assertFalse(flag.exists())
+
+    def test_shared_capture_limit(self):
+        self.cfg["max_capture_bytes"] = 3000
+        code = "import sys\nfor i in range(200):\n print('x'*5000);print('y'*5000,file=sys.stderr)"
+        out, error = execute(self.cfg, self.server().pool, code, max_chars=200)
+        self.assertFalse(error, out)
+        self.assertLessEqual(len(out), 200)
+        self.assertIn("capture_truncated=true", out)
+        self.assertLessEqual(
+            next((self.dir / "spills").glob("sp_*")).stat().st_size, 3000
+        )
+
+    def test_trailing_expression(self):
+        server = self.server()
+        for code, expected in [
+            ("v=40\nv+2", "42\n"),
+            ("print('hey'); 2+2", "hey\n"),
+            ("pass", "[ok empty]"),
+        ]:
+            self.assertEqual(execute(self.cfg, server.pool, code), (expected, False))
+
+
+class Shaping(Fixture):
+    def test_json_bearer_redaction_retains_structure(self):
+        payload = compact({"Authorization": "Bearer opaque", "next": "x" * 500})
+        store = Store(self.cfg)
+        output = store.shape(payload, 100)
+        key = re.search(r"spill=(\w+)", output)[1]
+        self.assertEqual(
+            store.json(key), {"Authorization": "[REDACTED]", "next": "x" * 500}
+        )
+        self.assertIsInstance(json.loads(output.split("\n", 1)[1]), dict)
+
+    def test_redaction_before_return_and_spill(self):
+        store = Store(self.cfg)
+        secrets = [
+            "sk-" + "a" * 30,
+            "AIza" + "x" * 30,
+            "ghp_" + "x" * 30,
+            "gho_" + "x" * 30,
+            "xoxb-" + "x" * 30,
+            "Authorization: Bearer " + "x" * 30,
+            "/mcp/" + "a" * 64,
+        ]
+        raw = "\n".join(secrets)
+        self.assertEqual(store.shape(raw, 1000), "\n".join(["[REDACTED]"] * 7))
+        text = store.shape(raw + "\n" + "z" * 1000, 120)
+        key = re.search(r"spill=(\w+)", text)[1]
+        self.assertEqual(store.path(key).stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(secrets[0], store.get(key))
+        self.assertEqual(store.get(key).count("[REDACTED]"), 7)
+        self.assertLessEqual(len(text), 120)
+
+    def test_eviction_and_error_budget(self):
+        store = Store({**self.cfg, "spill_max_bytes": 1})
+        first = store.shape("a" * 1000, 100)
+        key = re.search(r"spill=(\w+)", first)[1]
+        second = store.shape("b" * 1000, 100, "Boom")
+        with self.assertRaises(FileNotFoundError):
+            store.path(key)
+        self.assertEqual(store.get(re.search(r"spill=(\w+)", second)[1]), "b" * 1000)
+        for n in (1, 20, 50, 100):
+            self.assertLessEqual(len(store.shape("traceback" * 100, n, "Error")), n)
+
+    def test_json_outline(self):
+        store = Store(self.cfg)
+        obj = {"rows": list(range(1000))}
+        text = store.shape(compact(obj), 150)
+        self.assertIn('"rows":[0,1,"… 998 more"]', text)
+        self.assertEqual(store.json(re.search(r"spill=(\w+)", text)[1]), obj)
+
+    def test_reference_and_expansion(self):
+        cfg = self.dir / "cfg.json"
+        ref = self.dir / "client.json"
+        ref.write_text(
+            compact(
+                {
+                    "mcpServers": {
+                        "catalog": {
+                            "serverUrl": "https://example.invalid",
+                            "headers": {"A": "b"},
+                        }
+                    }
+                }
+            )
+        )
+        cfg.write_text(
+            compact(
+                {
+                    "mcp": {"a": {"url_from_mcp_config": str(ref) + "#catalog"}},
+                    "root": "${HOME}",
+                }
+            )
+        )
+        data = load(cfg)
+        self.assertEqual(data["root"], os.environ["HOME"])
+        self.assertEqual(data["mcp"]["a"]["headers"], {"A": "b"})
+        self.assertEqual(data["mcp"]["a"]["url"], "https://example.invalid")
