@@ -1,7 +1,10 @@
+import inspect
 import json
 import sys
 
+from .agents import Herdr
 from .executor import execute
+from .runtime import Files, Mcp, batch, shell
 from .shaper import Store, compact
 from .signatures import signature
 from .upstream import Pool, VERSION
@@ -43,6 +46,33 @@ TOOLS = [
 CHEAT = "fs sh batch mcp.call cli agents herdr spill emit"
 
 
+def _sig(name, fn, *, drop=()):
+    sig = inspect.signature(fn)
+    params = [
+        p for k, p in sig.parameters.items() if k != "self" and k not in drop
+    ]
+    return f"{name}{sig.replace(parameters=params)}"
+
+
+def _class_sigs(ns, cls, *, exclude=()):
+    return {
+        f"{ns}.{name}": _sig(f"{ns}.{name}", getattr(cls, name))
+        for name in sorted(cls.__dict__)
+        if not name.startswith("_") and name not in exclude and callable(getattr(cls, name))
+    }
+
+
+BUILTINS = {
+    "fs": _class_sigs("fs", Files),
+    "spill": _class_sigs("spill", Store, exclude=("locked", "shape")),
+    "herdr": _class_sigs("herdr", Herdr),
+    "sh": {"sh": _sig("sh", shell, drop=("cap",))},
+    "batch": {"batch": _sig("batch", batch)},
+    "emit": {"emit": "emit(obj)"},
+    "mcp.call": {"mcp.call": _sig("mcp.call", Mcp.call)},
+}
+
+
 class Server:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -70,16 +100,30 @@ class Server:
                 for k, v in sorted(groups.items())
             ]
             return " ".join([CHEAT, *counts])
-        entries = sorted(
+        entries = [
             (ns + "." + n, s)
             for ns, tools in groups.items()
             for n, s in tools.items()
             if query.lower() in (ns + "." + n).lower()
-        )
+        ]
+        for ns, sigs in BUILTINS.items():
+            if namespace and namespace not in (ns, "builtin", "builtins"):
+                continue
+            for full_name, text in sigs.items():
+                if query.lower() in full_name.lower():
+                    entries.append((full_name, text))
+        entries.sort(key=lambda item: item[0])
         if detail == "schema":
-            return compact(dict(entries[: min(5, limit)]))
+            return compact(
+                {
+                    n: ({"signature": s} if isinstance(s, str) else s)
+                    for n, s in entries[: min(5, limit)]
+                }
+            )
 
         def render(name, schema):
+            if isinstance(schema, str):
+                return schema
             if name.startswith("agents."):
                 return f"agents.run({name[7:]!r}, prompt, **options)"
             if name.startswith("cli."):

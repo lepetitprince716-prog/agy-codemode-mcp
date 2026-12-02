@@ -202,6 +202,33 @@ class Upstreams(Fixture):
         )
         self.assertEqual(server.discover(namespace="catalog"), sig)
 
+    def test_builtin_discovery_and_upstream_cache(self):
+        server, reqs = self.http()
+        self.cfg["mcp"]["offline"] = {"command": ["this-command-must-not-run"]}
+        isolated = self.server()
+        fs_sigs = isolated.discover(namespace="fs", detail="sig")
+        self.assertIn("fs.read(path, start=1, end=None, max_chars=None)", fs_sigs)
+        self.assertIn(
+            "spill.save(data, suffix)", isolated.discover(namespace="spill", detail="sig")
+        )
+        self.assertIn("sh(cmd,", isolated.discover(namespace="sh", detail="sig"))
+        self.assertNotIn("cap=", isolated.discover(namespace="sh", detail="sig"))
+        self.assertIn("batch(fns,", isolated.discover(namespace="batch", detail="sig"))
+        self.assertEqual(isolated.discover(namespace="emit", detail="sig"), "emit(obj)")
+        self.assertIn("herdr.read(", isolated.discover(namespace="herdr", detail="sig"))
+        self.assertIn(
+            "mcp.call(alias, tool", isolated.discover(namespace="mcp.call", detail="sig")
+        )
+        self.assertEqual(
+            json.loads(isolated.discover(namespace="emit", detail="schema")),
+            {"emit": {"signature": "emit(obj)"}},
+        )
+        self.assertIn("spill.grep(", server.discover(query="spill.grep"))
+        first = server.discover(namespace="catalog", detail="sig")
+        second = server.discover(namespace="catalog", detail="sig")
+        self.assertEqual(first, second)
+        self.assertEqual(sum(m["method"] == "tools/list" for m, _ in reqs), 2)
+
     def test_http_session_pagination_no_retry(self):
         server, reqs = self.http()
         code = "emit([mcp.catalog.lookup(key=0),mcp.call('catalog','dashed-tool',{'raw':True},raw=True)])"
@@ -379,6 +406,28 @@ emit([fs.head('rows',1),fs.tail('rows',1),fs.jsonl('rows',where={'n':2}),
         ]:
             self.assertEqual(execute(self.cfg, server.pool, code), (expected, False))
 
+    def test_emit_shresult_and_path_serialization(self):
+        server = self.server()
+        code = "r = sh(\"printf 'ok\\n'\"); emit({'res': r, 'p': Path('demo'), 's': {'b', 'a'}})"
+        out, error = execute(self.cfg, server.pool, code, cwd=self.dir)
+        self.assertFalse(error, out)
+        self.assertEqual(
+            json.loads(out),
+            {
+                "res": {"rc": 0, "out": "ok\n", "err": "", "truncated": False},
+                "p": "demo",
+                "s": ["a", "b"],
+            },
+        )
+        tail_out, tail_err = execute(
+            self.cfg, server.pool, "sh(\"printf 'tail\\n'\")", cwd=self.dir
+        )
+        self.assertFalse(tail_err, tail_out)
+        self.assertEqual(
+            json.loads(tail_out),
+            {"rc": 0, "out": "tail\n", "err": "", "truncated": False},
+        )
+
 
 class Shaping(Fixture):
     def test_json_bearer_redaction_retains_structure(self):
@@ -428,6 +477,16 @@ class Shaping(Fixture):
         text = store.shape(compact(obj), 150)
         self.assertIn('"rows":[0,1,"… 998 more"]', text)
         self.assertEqual(store.json(re.search(r"spill=(\w+)", text)[1]), obj)
+
+    def test_json_outline_scales_with_budget(self):
+        store = Store(self.cfg)
+        note = "a" * 85
+        obj = {"note": note, "items": [f"item-{i}" for i in range(10)], "blob": "z" * 5000}
+        text = store.shape(compact(obj), 3500)
+        self.assertLessEqual(len(text), 3500)
+        body = json.loads(text.split("\n", 1)[1])
+        self.assertEqual(body["note"], note)
+        self.assertGreater(len(body["items"]), 3)
 
     def test_reference_and_expansion(self):
         cfg = self.dir / "cfg.json"

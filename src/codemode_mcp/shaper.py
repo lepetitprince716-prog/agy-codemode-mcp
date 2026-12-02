@@ -5,11 +5,26 @@ import re
 import tempfile
 import uuid
 from contextlib import contextmanager
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 
+def _json_default(obj):
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return asdict(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, (set, frozenset)):
+        return sorted(obj, key=str)
+    if isinstance(obj, bytes):
+        return obj.decode(errors="replace")
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 def compact(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        value, ensure_ascii=False, separators=(",", ":"), default=_json_default
+    )
 
 
 SECRET = re.compile(
@@ -25,20 +40,47 @@ def atomic(path, data):
     os.replace(f.name, path)
 
 
-def outline(value, depth=0):
+OUTLINE_TIERS = (
+    (1500, 500, 8, 24),
+    (400, 200, 4, 16),
+    (0, 80, 2, 12),
+)
+
+
+def outline(value, depth=0, *, str_limit=80, list_limit=2, dict_limit=12):
     if depth >= 3 and isinstance(value, (dict, list)):
         return f"<{type(value).__name__}:{len(value)}>"
     if isinstance(value, dict):
         items = list(value.items())
-        result = {k: outline(v, depth + 1) for k, v in items[:12]}
-        if len(items) > 12:
-            result["…"] = len(items) - 12
+        result = {
+            k: outline(
+                v,
+                depth + 1,
+                str_limit=str_limit,
+                list_limit=list_limit,
+                dict_limit=dict_limit,
+            )
+            for k, v in items[:dict_limit]
+        }
+        if len(items) > dict_limit:
+            result["…"] = len(items) - dict_limit
         return result
     if isinstance(value, list):
-        return [outline(v, depth + 1) for v in value[:2]] + (
-            [f"… {len(value) - 2} more"] if len(value) > 2 else []
-        )
-    return value[:80] + "…" if isinstance(value, str) and len(value) > 80 else value
+        return [
+            outline(
+                v,
+                depth + 1,
+                str_limit=str_limit,
+                list_limit=list_limit,
+                dict_limit=dict_limit,
+            )
+            for v in value[:list_limit]
+        ] + ([f"… {len(value) - list_limit} more"] if len(value) > list_limit else [])
+    return (
+        value[:str_limit] + "…"
+        if isinstance(value, str) and len(value) > str_limit
+        else value
+    )
 
 
 class Store:
@@ -116,10 +158,9 @@ class Store:
             return (short or "[ok empty]")[:max_chars]
         try:
             obj = json.loads(data)
-            preview = compact(outline(obj))
             suffix = ".json"
         except (ValueError, RecursionError):
-            preview, suffix = None, ".txt"
+            obj, suffix = None, ".txt"
         key = self.save(data, suffix)
         tag = (
             f"err type={error}" if error else f"truncated raw={len(data)}->{max_chars}"
@@ -130,9 +171,24 @@ class Store:
             + "]\n"
         )
         n = max(0, max_chars - len(header))
+        preview = None
         if preview_text is not None:
             data = preview_text
-            preview = None
+        elif suffix == ".json":
+            for min_budget, str_limit, list_limit, dict_limit in OUTLINE_TIERS:
+                if n < min_budget:
+                    continue
+                candidate = compact(
+                    outline(
+                        obj,
+                        str_limit=str_limit,
+                        list_limit=list_limit,
+                        dict_limit=dict_limit,
+                    )
+                )
+                preview = candidate
+                if len(candidate) <= n:
+                    break
         if preview is not None and len(preview) > n:
             if isinstance(obj, dict):
                 sketch = {}
