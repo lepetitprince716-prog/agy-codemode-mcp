@@ -128,8 +128,12 @@ def batch(fns, max_workers=8, return_exceptions=True):
 
 
 class Mcp:
-    def __init__(self, path):
+    def __init__(self, path, aliases=None):
         self.path = path
+        self._aliases = None if aliases is None else tuple(sorted(aliases))
+
+    def __dir__(self):
+        return sorted({*super().__dir__(), *(self._aliases or ())})
 
     def call(self, alias, tool, args=None, raw=False):
         return self._rpc("call", dict(alias=alias, tool=tool, args=args, raw=raw))
@@ -150,14 +154,21 @@ class Mcp:
         return reply["result"]
 
     def __getattr__(self, alias):
+        if (alias.startswith("__") and alias.endswith("__")) or (
+            self._aliases is not None and alias not in self._aliases
+        ):
+            raise AttributeError(alias)
+
         class Tools:
             def __getattr__(_, tool):
+                if tool.startswith("__") and tool.endswith("__"):
+                    raise AttributeError(tool)
                 return lambda **args: self.call(alias, tool, args)
 
         return Tools()
 
 
-def bindings(cfg, path):
+def bindings(cfg, path, mcp_aliases=None):
     sh = partial(shell, cap=cfg["max_capture_bytes"])
 
     def cli(spec, *args, parse=None, stdin=None, cwd=None, timeout=None):
@@ -191,7 +202,7 @@ def bindings(cfg, path):
         fs=Files(),
         sh=sh,
         batch=batch,
-        mcp=Mcp(path),
+        mcp=Mcp(path, mcp_aliases),
         agents=Agents(cfg),
         herdr=Herdr(cfg),
         spill=Store(cfg),
@@ -216,8 +227,8 @@ class Output:
 
 
 def main():
-    cfg, code, path = json.load(sys.stdin)
-    scope = {"__name__": "__main__", **bindings(cfg, path)}
+    cfg, code, path, *rest = json.load(sys.stdin)
+    scope = {"__name__": "__main__", **bindings(cfg, path, rest[0] if rest else None)}
     tree = ast.parse(code, "<cm_exec>")
     tail = (
         tree.body.pop().value

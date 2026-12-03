@@ -174,7 +174,12 @@ def execute(cfg, pool, code, cwd=None, timeout_s=30, max_chars=4000):
             rc, out, err, cut, expired = capture(
                 [sys.executable, "-m", "codemode_mcp.runtime"],
                 data=compact(
-                    [{k: v for k, v in cfg.items() if k != "mcp"}, code, path]
+                    [
+                        {k: v for k, v in cfg.items() if k != "mcp"},
+                        code,
+                        path,
+                        sorted(cfg.get("mcp", ())),
+                    ]
                 ),
                 cwd=cwd,
                 env=env,

@@ -2,7 +2,7 @@ import inspect
 import json
 import sys
 
-from .agents import Herdr
+from .agents import FLAGS, Herdr
 from .executor import execute
 from .runtime import Files, Mcp, batch, shell
 from .shaper import Store, compact
@@ -90,10 +90,40 @@ class Server:
             groups[ns] = peer.tools
         for ns in ("cli", "agents"):
             if not namespace or namespace == ns:
-                names = set(self.cfg.get(ns, {}))
+                configured = self.cfg.get(ns, {})
+                names = set(configured)
                 if ns == "agents":
                     names.update(("codex", "pi", "opencode"))
-                groups[ns] = dict.fromkeys(names, {})
+                    groups[ns] = {
+                        name: {
+                            "signature": f"agents.run({name!r}, prompt, **options)",
+                            "options": sorted(
+                                set(FLAGS.get(name, {}))
+                                | set(configured.get(name, {}).get("flags", {}))
+                                | ({"effort", "service_tier"} if name == "codex" else set())
+                                | {"cwd", "max_chars", "extra_args"}
+                            ),
+                            "methods": [
+                                "run",
+                                "start",
+                                "status",
+                                "wait",
+                                "tail",
+                                "read",
+                                "stop",
+                            ],
+                        }
+                        for name in names
+                    }
+                else:
+                    groups[ns] = {
+                        name: {
+                            "signature": f"cli.{name}(*args, parse?, stdin?, cwd?, timeout?)",
+                            "parse": configured.get(name, {}).get("parse", "text"),
+                            "timeout": configured.get(name, {}).get("timeout", 30),
+                        }
+                        for name in names
+                    }
         if detail == "summary" or not (query or namespace or detail):
             counts = [
                 f"{k}:{sum(query.lower() in (k + '.' + n).lower() for n in v)}"
@@ -114,12 +144,18 @@ class Server:
                     entries.append((full_name, text))
         entries.sort(key=lambda item: item[0])
         if detail == "schema":
-            return compact(
-                {
-                    n: ({"signature": s} if isinstance(s, str) else s)
-                    for n, s in entries[: min(5, limit)]
+            cap = min(5, limit)
+            payload = {
+                n: ({"signature": s} if isinstance(s, str) else s)
+                for n, s in entries[:cap]
+            }
+            if len(entries) > cap:
+                payload["_truncated"] = {
+                    "shown": cap,
+                    "total": len(entries),
+                    "remaining": len(entries) - cap,
                 }
-            )
+            return compact(payload)
 
         def render(name, schema):
             if isinstance(schema, str):
@@ -203,6 +239,9 @@ class Server:
                         "error": {"code": -32700, "message": "Parse error"},
                     }
                 if reply is not None:
-                    print(compact(reply), flush=True)
+                    sys.stdout.buffer.write(
+                        (compact(reply) + "\n").encode("utf-8", "replace")
+                    )
+                    sys.stdout.buffer.flush()
         finally:
             self.pool.close()

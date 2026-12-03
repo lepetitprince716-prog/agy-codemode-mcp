@@ -5,17 +5,17 @@ import re
 import tempfile
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, is_dataclass
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 
 
 def _json_default(obj):
     if is_dataclass(obj) and not isinstance(obj, type):
-        return asdict(obj)
+        return {f.name: getattr(obj, f.name) for f in fields(obj)}
     if isinstance(obj, Path):
         return str(obj)
     if isinstance(obj, (set, frozenset)):
-        return sorted(obj, key=str)
+        return sorted(obj, key=lambda x: (type(x).__name__, str(x)))
     if isinstance(obj, bytes):
         return obj.decode(errors="replace")
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
@@ -28,15 +28,29 @@ def compact(value):
 
 
 SECRET = re.compile(
-    r"""(?i)(?:authorization:\s*)?bearer[ \t]+[^\s"',;\\<>}]+|/mcp/[a-f0-9]{64}|"""
-    r"(?:sk-|AIza|gh[po]_|xox[baprs]-)[\w.-]+"
+    r"""(?<![A-Za-z0-9_])(?:(?i:authorization:\s*bearer)[ \t]+[^\s"',;\\<>}]+|"""
+    r"""(?i:bearer)[ \t]+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{12,}|"""
+    r"""(?i:bearer)[ \t]+[A-Za-z0-9._~+/=-]{20,}|"""
+    r"(?:ctx7)?sk-(?:proj-|live-|test-|ant-|or-v1-)?[A-Za-z0-9_-]{20,}|"
+    r"AIza[A-Za-z0-9_-]{20,}|"
+    r"gh[pousr]_[A-Za-z0-9_]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{16,})|"
+    r"(?i:\\?/mcp\\?/[a-f0-9]{64})"
 )
+JSON_BEARER = re.compile(
+    r"""(?i)("authorization"\s*:\s*")bearer[ \t]+[^\s"',;\\<>}]+"""
+)
+
+
+def redact_text(text):
+    return SECRET.sub("[REDACTED]", JSON_BEARER.sub(r"\1[REDACTED]", text))
 
 
 def atomic(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        f.write(data.encode())
+        f.write(data.encode("utf-8", "replace"))
     os.replace(f.name, path)
 
 
@@ -98,6 +112,8 @@ class Store:
             yield
 
     def save(self, data, suffix):
+        if self.redact:
+            data = redact_text(data)
         key = "sp_" + uuid.uuid4().hex[:16]
         path = self.dir / (key + suffix)
         with self.locked():
@@ -144,15 +160,15 @@ class Store:
     def shape(self, data, max_chars, error=None, truncated=False, preview_text=None):
         if max_chars < 1:
             raise ValueError("max_chars must be positive")
-        raw = data.encode()
+        raw = data.encode("utf-8", "replace")
         truncated |= len(raw) > self.cap
         data = raw[: self.cap].decode(errors="ignore")
         if self.redact:
-            data = SECRET.sub("[REDACTED]", data)
+            data = redact_text(data)
             if preview_text is not None:
-                preview_text = SECRET.sub("[REDACTED]", preview_text)
+                preview_text = redact_text(preview_text)
             if error:
-                error = SECRET.sub("[REDACTED]", error)
+                error = redact_text(error)
         if not error and not truncated and len(data) <= max_chars:
             short = data if preview_text is None else preview_text
             return (short or "[ok empty]")[:max_chars]
@@ -186,6 +202,8 @@ class Store:
                         dict_limit=dict_limit,
                     )
                 )
+                if self.redact:
+                    candidate = redact_text(candidate)
                 preview = candidate
                 if len(candidate) <= n:
                     break

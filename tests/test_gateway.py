@@ -229,6 +229,55 @@ class Upstreams(Fixture):
         self.assertEqual(first, second)
         self.assertEqual(sum(m["method"] == "tools/list" for m, _ in reqs), 2)
 
+    def test_agents_cli_schema_and_truncation_notice(self):
+        self.cfg["agents"] = {
+            f"a{i}": {"command": ["echo"], "flags": {"custom_opt": "--custom"}, "env": {"SECRET": "topsecret"}}
+            for i in range(6)
+        }
+        self.cfg["cli"] = {
+            "box": {"command": ["/usr/bin/env"], "parse": "json", "timeout": 12, "env": {"TOKEN": "hidden"}}
+        }
+        server = self.server()
+        agents_schema = json.loads(server.discover(namespace="agents", detail="schema"))
+        self.assertEqual(
+            agents_schema["_truncated"], {"shown": 5, "total": 9, "remaining": 4}
+        )
+        self.assertIn("custom_opt", agents_schema["agents.a0"]["options"])
+        self.assertNotIn("topsecret", json.dumps(agents_schema))
+        cli_schema = json.loads(server.discover(namespace="cli", detail="schema"))
+        self.assertEqual(
+            cli_schema,
+            {
+                "cli.box": {
+                    "signature": "cli.box(*args, parse?, stdin?, cwd?, timeout?)",
+                    "parse": "json",
+                    "timeout": 12,
+                }
+            },
+        )
+        self.assertNotIn("hidden", json.dumps(cli_schema))
+
+    def test_dir_mcp_lists_aliases_without_leaking_specs(self):
+        self.cfg["mcp"] = {
+            "chief": {"url": "http://127.0.0.1:9/secret", "headers": {"X-Key": "nope"}},
+            "alpha": {"command": ["true"]},
+        }
+        server = self.server()
+        out, error = execute(
+            self.cfg,
+            server.pool,
+            "emit([sorted(k for k in dir(mcp) if not k.startswith('_')), hasattr(mcp, 'chief'), hasattr(mcp, 'nope')])",
+        )
+        self.assertFalse(error, out)
+        names, has_chief, has_nope = json.loads(out)
+        self.assertIn("chief", names)
+        self.assertIn("alpha", names)
+        self.assertIn("call", names)
+        self.assertTrue(has_chief)
+        self.assertFalse(has_nope)
+        self.assertNotIn("secret", out)
+        self.assertNotIn("nope", out)
+
     def test_http_session_pagination_no_retry(self):
         server, reqs = self.http()
         code = "emit([mcp.catalog.lookup(key=0),mcp.call('catalog','dashed-tool',{'raw':True},raw=True)])"
@@ -459,6 +508,72 @@ class Shaping(Fixture):
         self.assertNotIn(secrets[0], store.get(key))
         self.assertEqual(store.get(key).count("[REDACTED]"), 7)
         self.assertLessEqual(len(text), 120)
+
+    def test_redaction_preserves_task_and_ordinary_ids(self):
+        store = Store(self.cfg)
+        safe = [
+            "task-12345",
+            "task-eial",
+            "disk-001",
+            "mask-abcde12345",
+            "ask-foo12345",
+            "task-abcdefghijklmnopqrstuvwxyz12345",
+            "flask-server-99",
+            "my_sk-12345678901234567890",
+            "sk-12345",
+            "the bearer of bad news",
+            "Bearer authentication is required",
+            'WWW-Authenticate: Bearer realm="registry"',
+        ]
+        self.assertEqual(json.loads(store.shape(compact(safe), 2000)), safe)
+        prefixed = [
+            "sk-proj-" + "A" * 20,
+            "sk-ant-" + "B" * 20,
+            "sk-or-v1-" + "C" * 20,
+            "ctx7sk-" + "d" * 20,
+            "ghu_" + "D" * 20,
+            "github_pat_" + "E" * 20,
+            "bearer " + "e" * 20,
+            "/mcp/" + "aB" * 32,
+        ]
+        self.assertEqual(
+            json.loads(store.shape(compact(prefixed), 2000)), ["[REDACTED]"] * 8
+        )
+        diff_line = "-sk-proj-" + "A" * 35
+        self.assertEqual(store.shape(diff_line, 200), "-[REDACTED]")
+        lower_auth = store.shape(compact({"Authorization": "bearer opaque"}), 200)
+        self.assertEqual(json.loads(lower_auth), {"Authorization": "[REDACTED]"})
+        escaped = '{"url":"https:\\/\\/example.invalid\\/mcp\\/' + "a" * 64 + '","pad":"' + "z" * 5000 + '"}'
+        shaped = store.shape(escaped, 3500)
+        self.assertNotIn("a" * 64, shaped)
+        saved_key = store.save("sk-proj-" + "F" * 25, ".txt")
+        self.assertEqual(store.get(saved_key), "[REDACTED]")
+
+    def test_lone_surrogate_and_defaultdict_dataclass(self):
+        from collections import defaultdict
+        from dataclasses import dataclass
+
+        @dataclass
+        class Box:
+            counts: object
+
+        encoded = compact(Box(defaultdict(int, {"ok": 1})))
+        self.assertEqual(json.loads(encoded), {"counts": {"ok": 1}})
+        req_surrogate = self.request(
+            "tools/call",
+            {
+                "name": "cm_exec",
+                "arguments": {
+                    "code": 'print(json.dumps({"note": "x"*90 + chr(0xD800), "pad": "z"*5000}))',
+                    "max_chars": 3500,
+                },
+            },
+            key=1,
+        )
+        req_ping = self.request("ping", key=2)
+        replies = self.wire([req_surrogate, req_ping])
+        self.assertEqual([r["id"] for r in replies], [1, 2])
+        self.assertEqual(replies[1]["result"], {})
 
     def test_eviction_and_error_budget(self):
         store = Store({**self.cfg, "spill_max_bytes": 1})
